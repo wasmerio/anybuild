@@ -45,7 +45,7 @@ fn mise_source(dependency: &str) -> Option<&'static str> {
     Some(match dependency {
         "php" => "github:adwinying/php",
         "go-wasix" => "ubi:wasix-org/go[extract_all=true,bin_path=bin/]",
-        "hugo" => "ubi:gohugoio/hugo[matching=extended]",
+        "hugo" => "github:gohugoio/hugo[matching_regex=^hugo_extended_[0-9]]",
         _ => return None,
     })
 }
@@ -752,6 +752,21 @@ mod tests {
             .unwrap();
         assert!(backend.docker_out_path.join("app/main.py").is_file());
         assert!(!backend.docker_out_path.join("app/.env").exists());
+    }
+
+    #[test]
+    fn hugo_install_uses_versioned_extended_release() {
+        let dependency = Package {
+            name: "hugo".into(),
+            backend: DependencyBackend::Default,
+            version: Some("0.139.0".into()),
+            architecture: None,
+        };
+        let contents = dependency_install_contents(&dependency).unwrap();
+        assert!(contents.ends_with(
+            "mise use --global \
+             \"github:gohugoio/hugo[matching_regex=^hugo_extended_[0-9]]@0.139.0\"\n"
+        ));
     }
 
     #[test]
