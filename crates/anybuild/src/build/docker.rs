@@ -43,21 +43,11 @@ pub(crate) fn internal_image_name(name: &str) -> String {
 /// Port of `DockerBuildBackend.mise_mapper`.
 fn mise_source(dependency: &str) -> Option<&'static str> {
     Some(match dependency {
-        "php" => "ubi:adwinying/php",
+        "php" => "github:adwinying/php",
         "go-wasix" => "ubi:wasix-org/go[extract_all=true,bin_path=bin/]",
-        "composer" => "ubi:composer/composer",
         "hugo" => "ubi:gohugoio/hugo[matching=extended]",
         _ => return None,
     })
-}
-
-fn mise_postinstall(dependency: &str) -> Option<&'static str> {
-    match dependency {
-        "composer" => Some(
-            r#"composer_dir=$(mise where ubi:composer/composer); ln -s "$composer_dir/composer.phar" /usr/local/bin/composer"#,
-        ),
-        _ => None,
-    }
 }
 
 pub(crate) fn dependency_install_contents(dependency: &Package) -> Result<String> {
@@ -119,9 +109,6 @@ pub(crate) fn dependency_install_contents(dependency: &Package) -> Result<String
         contents.push_str(&format!(
             "RUN --mount=type=cache,target=/mise/cache,sharing=locked mise use --global \"{package_name}\"\n"
         ));
-    }
-    if let Some(postinstall) = mise_postinstall(&dependency.name) {
-        contents.push_str(&format!("RUN {postinstall}\n"));
     }
     Ok(contents)
 }
@@ -838,7 +825,7 @@ mod tests {
                     Package {
                         name: "php".to_owned(),
                         backend: DependencyBackend::Default,
-                        version: Some("8.3".to_owned()),
+                        version: Some("8.3.29".to_owned()),
                         architecture: None,
                     },
                     Package {
@@ -913,7 +900,7 @@ mod tests {
         assert!(contents.contains("RUN mkdir -p /app\n"));
         assert!(contents.contains("WORKDIR /app\n"));
         assert!(contents.contains(
-            "RUN --mount=type=cache,target=/mise/cache,sharing=locked mise use --global \"ubi:adwinying/php@8.3\"\n"
+            "RUN --mount=type=cache,target=/mise/cache,sharing=locked mise use --global \"github:adwinying/php@8.3.29\"\n"
         ));
         assert!(contents.contains(
             "RUN curl -L --output /usr/bin/composer https://github.com/composer/composer/releases/download/2.9.2/composer.phar && chmod +x /usr/bin/composer\n"
