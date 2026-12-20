@@ -44,7 +44,7 @@ pub(crate) fn internal_image_name(name: &str) -> String {
 fn mise_source(dependency: &str) -> Option<&'static str> {
     Some(match dependency {
         "php" => "github:adwinying/php",
-        "go-wasix" => "ubi:wasix-org/go[extract_all=true,bin_path=bin/]",
+        "go-wasix" => "github:wasix-org/go[bin_path=bin]",
         "hugo" => "github:gohugoio/hugo[matching_regex=^hugo_extended_[0-9]]",
         _ => return None,
     })
@@ -767,6 +767,18 @@ mod tests {
             "mise use --global \
              \"github:gohugoio/hugo[matching_regex=^hugo_extended_[0-9]]@0.139.0\"\n"
         ));
+    }
+
+    #[test]
+    fn go_wasix_install_uses_github_backend() {
+        let dependency = Package {
+            name: "go-wasix".into(),
+            backend: DependencyBackend::Default,
+            version: None,
+            architecture: None,
+        };
+        let contents = dependency_install_contents(&dependency).unwrap();
+        assert!(contents.ends_with("mise use --global \"github:wasix-org/go[bin_path=bin]\"\n"));
     }
 
     #[test]
