@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.34.1](https://github.com/wasmerio/anybuild/compare/v0.34.0...v0.34.1) (2026-12-20)
+
+
+### Bug Fixes
+
+* install extended Hugo with the mise GitHub backend ([15cff6a](https://github.com/wasmerio/anybuild/commit/15cff6ac590fc00ae6c5335089ad6d65a1f8e8ac))
+* install go-wasix with the mise GitHub backend ([cf8401b](https://github.com/wasmerio/anybuild/commit/cf8401bdf7e8c866e6510b7ccc75d1f52c5bfc54))
+* install PHP with the mise GitHub backend ([54749d4](https://github.com/wasmerio/anybuild/commit/54749d4593a96789b4d5176ce32a4a516493b666))
+
 ## [0.34.0](https://github.com/wasmerio/anybuild/compare/v0.33.3...v0.34.0) (2026-11-20)
 
 

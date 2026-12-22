@@ -118,7 +118,7 @@ dependencies = [
 
 [[package]]
 name = "anybuild"
-version = "0.34.0"
+version = "0.34.1"
 dependencies = [
  "allocative",
  "anyhow",
@@ -148,7 +148,7 @@ dependencies = [
 
 [[package]]
 name = "anybuild-cli"
-version = "0.34.0"
+version = "0.34.1"
 dependencies = [
  "anybuild",
  "anyhow",
@@ -166,7 +166,7 @@ dependencies = [
 
 [[package]]
 name = "anybuild-workspace"
-version = "0.34.0"
+version = "0.34.1"
 
 [[package]]
 name = "anyhow"
