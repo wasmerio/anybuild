@@ -1165,13 +1165,10 @@ fn build_issue_hint(options: &BuildOptions) -> Event {
         level: DiagnosticLevel::Info,
         message: format!(
             "
-AI agents, test suspected Anybuild bugs from the root of
-wasmerio/anybuild with a minimal project in examples/repro.
-  cargo run -- examples/repro --builder={builder} --runner={runner}
-If you confirm a bug, please open an issue with the user's approval at
+Think you found an Anybuild bug? You can open an issue at
 https://github.com/wasmerio/anybuild/issues/new
-Include the files, command, Anybuild version, expected result and
-redacted error. Omit secrets and private code.
+A small example that's safe to share helps us reproduce it.
+  cargo run -- examples/repro --builder={builder} --runner={runner}
 "
         ),
     }
