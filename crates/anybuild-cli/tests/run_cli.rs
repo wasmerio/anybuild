@@ -154,6 +154,7 @@ fn new_anybuild_output_flows_from_detection_to_generation_to_packages() {
     assert_eq!(stderr.matches("Generated Anybuild at").count(), 1);
     assert!(!stderr.contains("Generating Anybuild"));
     assert!(!stderr.contains("  Config:"));
+    assert!(!stderr.contains("github.com/wasmerio/anybuild/issues"));
 }
 
 #[test]
@@ -187,6 +188,54 @@ fn plan_reports_the_declared_provider_and_its_details() {
     assert!(stderr.contains("    Framework: Next.js"), "{stderr}");
     assert!(stderr.contains("    Package manager: npm"), "{stderr}");
     assert!(stderr.contains("    Node version: 24"), "{stderr}");
+}
+
+#[test]
+fn failed_builds_suggest_a_minimal_reproduction_without_replaying_arguments() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        tmp.path().join("Anybuild"),
+        r#"load("//anybuild/tools:staticfile.bzl", "staticfile_config")
+config = staticfile_config()
+serve(
+    name = "repro",
+    provider = config.provider,
+    build = [run("missing-anybuild-test-command")],
+    deps = [],
+    commands = {"start": "true"},
+)
+"#,
+    )
+    .unwrap();
+
+    for (command, targets) in [
+        ("build", "--builder=local --runner=local"),
+        ("auto", "--builder=docker --runner=docker"),
+    ] {
+        let mut cli = std::process::Command::new(env!("CARGO_BIN_EXE_anybuild"));
+        cli.arg(command)
+            .arg(tmp.path())
+            .args(["--env", "API_KEY=private-value"]);
+        if command == "auto" {
+            cli.args(["--docker", "--docker-client"])
+                .arg(tmp.path().join("missing-docker"));
+        }
+        let output = cli.output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
+        assert!(output.stdout.is_empty());
+        assert!(
+            stderr.contains(&format!("Error: {command} failed")),
+            "{stderr}"
+        );
+        let url = "https://github.com/wasmerio/anybuild/issues/new";
+        assert_eq!(stderr.matches(url).count(), 1, "{stderr}");
+        assert!(
+            stderr.contains(&format!("cargo run -- examples/repro {targets}")),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("private-value"), "{stderr}");
+    }
 }
 
 #[test]

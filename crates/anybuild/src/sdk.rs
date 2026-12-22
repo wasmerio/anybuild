@@ -694,6 +694,15 @@ impl Anybuild {
         options: BuildOptions,
         operation: &OperationContext,
     ) -> AnyResult<BuildOutcome> {
+        self.build_project(&options, operation)
+            .inspect_err(|_| operation.emit(build_issue_hint(&options)))
+    }
+
+    fn build_project(
+        &self,
+        options: &BuildOptions,
+        operation: &OperationContext,
+    ) -> AnyResult<BuildOutcome> {
         let mut path = self.root.clone();
         let mut subdir = self.subdir.clone();
         let mut build_environment = options.build_environment.clone();
@@ -1142,6 +1151,26 @@ fn project_plan(context: &ProjectContext) -> ProjectPlan {
         config: crate::providers::exclude_defaults_json(&config),
         services: context.serve.services.clone().unwrap_or_default(),
         serve: context.serve.clone(),
+    }
+}
+
+fn build_issue_hint(options: &BuildOptions) -> Event {
+    // Use only known targets. The original command can contain secrets.
+    let builder = match options.build_environment {
+        BuildEnvironment::Local => "local",
+        BuildEnvironment::Docker(_) => "docker",
+    };
+    let runner = options.runtime_environment.runner_name();
+    Event::Diagnostic {
+        level: DiagnosticLevel::Info,
+        message: format!(
+            "
+Think you found an Anybuild bug? You can open an issue at
+https://github.com/wasmerio/anybuild/issues/new
+A small example that's safe to share helps us reproduce it.
+  cargo run -- examples/repro --builder={builder} --runner={runner}
+"
+        ),
     }
 }
 
