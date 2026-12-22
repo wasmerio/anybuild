@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.35.0](https://github.com/wasmerio/anybuild/compare/v0.34.1...v0.35.0) (2026-12-22)
+
+
+### Features
+
+* suggest a minimal bug report when a build fails ([#152](https://github.com/wasmerio/anybuild/issues/152)) ([6365e8f](https://github.com/wasmerio/anybuild/commit/6365e8f00d03f369a22990c81c347c66bf3dae1d))
+
+
+### Bug Fixes
+
+* pin mise to v2026.12.15 in Docker builds and runtime images ([#150](https://github.com/wasmerio/anybuild/issues/150)) ([fe88c8b](https://github.com/wasmerio/anybuild/commit/fe88c8b80f50e67d254cd0ae23bef270a8e87f17))
+
 ## [0.34.1](https://github.com/wasmerio/anybuild/compare/v0.34.0...v0.34.1) (2026-12-20)
 
 
