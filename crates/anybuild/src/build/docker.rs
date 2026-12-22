@@ -113,7 +113,7 @@ pub(crate) fn dependency_install_contents(dependency: &Package) -> Result<String
     Ok(contents)
 }
 
-/// The build-stage preamble (verbatim from docker.py).
+/// The build-stage preamble.
 const DOCKERFILE_HEADER: &str = "\
 # syntax=docker/dockerfile:1.7-labs
 FROM debian:trixie-slim AS build
@@ -131,14 +131,16 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \\
         sudo curl ca-certificates unzip git
 
 SHELL [\"/bin/bash\", \"-o\", \"pipefail\", \"-c\"]
-ENV MISE_DATA_DIR=\"/mise\"
-ENV MISE_CONFIG_DIR=\"/mise\"
-ENV MISE_CACHE_DIR=\"/mise/cache\"
-ENV MISE_INSTALL_PATH=\"/usr/local/bin/mise\"
-ENV PATH=\"/mise/shims:$PATH\"
-
-RUN curl https://mise.run | sh
 ";
+
+pub(crate) const MISE_SETUP: &str = r#"ENV MISE_DATA_DIR="/mise"
+ENV MISE_CONFIG_DIR="/mise"
+ENV MISE_CACHE_DIR="/mise/cache"
+ENV MISE_INSTALL_PATH="/usr/local/bin/mise"
+ENV PATH="/mise/shims:$PATH"
+
+RUN curl -fsSL https://mise.run | MISE_VERSION=v2026.12.15 sh
+"#;
 
 fn environment_contents(
     operation: &OperationContext,
@@ -356,6 +358,7 @@ impl DockerBuildBackend {
         steps: &[Step],
     ) -> Result<String> {
         let mut docker_file_contents = String::from(DOCKERFILE_HEADER);
+        docker_file_contents.push_str(MISE_SETUP);
         docker_file_contents.push_str(&environment_contents(&self.operation, build_env));
 
         for mount in mounts {
@@ -923,7 +926,9 @@ mod tests {
         assert!(contents.starts_with(
             "# syntax=docker/dockerfile:1.7-labs\nFROM debian:trixie-slim AS build\n"
         ));
-        assert!(contents.contains("RUN curl https://mise.run | sh\n"));
+        assert!(
+            contents.contains("RUN curl -fsSL https://mise.run | MISE_VERSION=v2026.12.15 sh\n")
+        );
         assert!(contents.contains("RUN mkdir -p /app\n"));
         assert!(contents.contains("WORKDIR /app\n"));
         assert!(contents.contains(
@@ -981,7 +986,7 @@ mod tests {
         assert!(contents.contains("ENV PUBLIC_API_URL=\"https://api.example\"\n"));
         assert!(contents.contains("ENV ANYBUILD_PHP_VERSION=\"8.3\"\n"));
         let env_at = contents.find("ENV PUBLIC_API_URL=").unwrap();
-        assert!(env_at > contents.find("RUN curl https://mise.run | sh").unwrap());
+        assert!(env_at > contents.find(MISE_SETUP).unwrap());
     }
 
     #[test]

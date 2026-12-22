@@ -8,7 +8,7 @@ use std::rc::Rc;
 use anyhow::{bail, ensure, Context, Result};
 use indexmap::IndexMap;
 
-use crate::build::docker::dependency_install_contents;
+use crate::build::docker::{dependency_install_contents, MISE_SETUP};
 use crate::build::BuildBackend;
 use crate::internal::volumes::load_volume_mappings;
 use crate::operation::OperationContext;
@@ -29,15 +29,6 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
         curl ca-certificates unzip git xz-utils
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
-"#;
-
-const MISE_SETUP: &str = r#"ENV MISE_DATA_DIR="/mise"
-ENV MISE_CONFIG_DIR="/mise"
-ENV MISE_CACHE_DIR="/mise/cache"
-ENV MISE_INSTALL_PATH="/usr/local/bin/mise"
-ENV PATH="/mise/shims:$PATH"
-
-RUN curl https://mise.run | sh
 "#;
 
 const RUNTIME_STAGE: &str = r#"
@@ -619,7 +610,7 @@ mod tests {
             let install = dockerfile.find("install sendmail-bin").unwrap();
             assert!(install > runtime);
             assert!(!dockerfile.contains("mise use --global \"sendmail"));
-            assert_eq!(dockerfile.contains("RUN curl https://mise.run"), with_node);
+            assert_eq!(dockerfile.contains(MISE_SETUP), with_node);
         }
     }
 
