@@ -343,8 +343,8 @@ impl DockerBuildBackend {
             let name = format!("anybuild_copy_{index}");
             let target = self.docker_path.join("contexts").join(&name);
             let mut patterns = step.ignore.clone().unwrap_or_default();
-            patterns.extend([".anybuild".to_owned(), "Anybuild".to_owned()]);
-            crate::build::local::copy_tree_with_gitignore(&source, &target, &patterns)?;
+            patterns.push("Anybuild".to_owned());
+            crate::build::local::copy_tree(&source, &target, &patterns, true)?;
             contexts.push((name, target));
         }
         Ok(contexts)
