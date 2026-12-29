@@ -333,15 +333,18 @@ impl DockerBuildBackend {
             if !step.gitignore || step.base != "source" || step.is_download() {
                 continue;
             }
-            let source = self.src_dir.join(&step.source);
+            let source = crate::build::local::resolve_in_root(
+                &self.src_dir.canonicalize()?,
+                &self.src_dir.join(&step.source),
+            )?;
             if !source.is_dir() {
                 continue;
             }
             let name = format!("anybuild_copy_{index}");
             let target = self.docker_path.join("contexts").join(&name);
             let mut patterns = step.ignore.clone().unwrap_or_default();
-            patterns.extend([".anybuild".to_owned(), "Anybuild".to_owned()]);
-            crate::build::local::copy_tree_with_gitignore(&source, &target, &patterns)?;
+            patterns.push("Anybuild".to_owned());
+            crate::build::local::copy_tree(&source, &target, &patterns, true)?;
             contexts.push((name, target));
         }
         Ok(contexts)
@@ -580,6 +583,16 @@ mod tests {
         .unwrap()
     }
 
+    fn gitignored_copy(source: &str) -> Step {
+        Step::Copy(CopyStep {
+            source: source.into(),
+            target: "/app".into(),
+            base: "source".into(),
+            ignore: None,
+            gitignore: true,
+        })
+    }
+
     #[test]
     fn test_mount_paths() {
         let tmp = tempfile::tempdir().unwrap();
@@ -662,6 +675,105 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
+    fn gitignored_node_context_rejects_outside_canary_before_docker_runs() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut backend = backend(tmp.path());
+        backend.docker_client = tmp.path().join("unused-docker").display().to_string();
+        let web = backend.src_dir.join("web");
+        std::fs::create_dir(&web).unwrap();
+        std::fs::write(
+            web.join("package.json"),
+            r#"{"scripts":{"build":"vite build"},"devDependencies":{"vite":"8.2.0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(tmp.path().join("canary"), "outside the project").unwrap();
+        symlink("../../canary", web.join("leak")).unwrap();
+
+        let plan = crate::Anybuild::new(&backend.src_dir)
+            .with_subdir("web")
+            .plan(crate::PlanOptions {
+                build_environment: crate::BuildEnvironment::Docker(Default::default()),
+                ..Default::default()
+            })
+            .unwrap();
+        let steps = &plan.serve.build;
+        let index = steps
+            .iter()
+            .position(|step| matches!(step, Step::Copy(copy) if copy.gitignore))
+            .expect("Node source copy");
+        let error = backend
+            .build("app", &IndexMap::new(), &IndexMap::new(), &[], steps)
+            .unwrap_err();
+        let staged = backend
+            .docker_path
+            .join(format!("contexts/anybuild_copy_{index}/web/leak"));
+        assert!(staged.symlink_metadata().is_err(), "staged the canary");
+        assert!(error.to_string().contains("outside"), "{error:#}");
+        assert!(!backend.docker_file_path.exists());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn gitignored_context_rejects_link_chains_and_symlinked_copy_roots() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let backend = backend(tmp.path());
+        let outside = tmp.path().join("src-other");
+        std::fs::create_dir_all(outside.join("nested")).unwrap();
+        std::fs::write(outside.join("nested/canary"), "outside").unwrap();
+        std::fs::write(backend.src_dir.join(".gitignore"), "ignored\n").unwrap();
+        symlink(&outside, backend.src_dir.join("ignored")).unwrap();
+        symlink("ignored/nested", backend.src_dir.join("alias")).unwrap();
+
+        // The intermediate link is excluded, so the walk must catch the
+        // escape through alias itself, regardless of directory order.
+        for source in [".", "alias", "ignored/nested"] {
+            let steps = [gitignored_copy(source)];
+            let error = backend.filtered_copy_contexts(&steps).unwrap_err();
+            assert!(error.to_string().contains("outside"), "{source}: {error:#}");
+            let context = backend.docker_path.join("contexts/anybuild_copy_0");
+            assert!(!context.join("alias").is_symlink());
+            assert!(!context.join("alias/canary").exists());
+            assert!(!context.join("canary").exists());
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn gitignored_context_preserves_links_inside_the_staged_tree() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let backend = backend(tmp.path());
+        let source = &backend.src_dir;
+        std::fs::create_dir(source.join("web")).unwrap();
+        std::fs::write(source.join("web/main.js"), "hello").unwrap();
+        std::fs::write(source.join(".gitignore"), "ignored\n").unwrap();
+        symlink(tmp.path(), source.join("ignored")).unwrap();
+        symlink("main.js", source.join("web/entry.js")).unwrap();
+        symlink(source.join("web"), source.join("public")).unwrap();
+
+        let contexts = backend
+            .filtered_copy_contexts(&[gitignored_copy(".")])
+            .unwrap();
+        let context = &contexts[0].1;
+        assert!(context.join("ignored").symlink_metadata().is_err());
+        assert!(context.join("public").is_symlink());
+        assert_eq!(
+            std::fs::read_link(context.join("web/entry.js")).unwrap(),
+            Path::new("main.js")
+        );
+        assert_eq!(
+            context.join("public/entry.js").canonicalize().unwrap(),
+            context.join("web/main.js").canonicalize().unwrap()
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn gitignored_copies_use_filtered_named_contexts_and_rebuild_cleanly() {
         use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
@@ -685,13 +797,7 @@ mod tests {
         std::fs::set_permissions(&client, std::fs::Permissions::from_mode(0o755)).unwrap();
         backend.docker_client = client.display().to_string();
         let steps = vec![
-            Step::Copy(CopyStep {
-                source: ".".into(),
-                target: "/app".into(),
-                base: "source".into(),
-                ignore: None,
-                gitignore: true,
-            }),
+            gitignored_copy("."),
             Step::Copy(CopyStep {
                 source: ".".into(),
                 target: "/raw".into(),
@@ -729,13 +835,7 @@ mod tests {
         std::fs::write(backend.src_dir.join(".gitignore"), ".env\n").unwrap();
         std::fs::write(backend.src_dir.join(".env"), "DUMMY=not-a-secret").unwrap();
         std::fs::write(backend.src_dir.join("main.py"), "print('hello')").unwrap();
-        let steps = [Step::Copy(CopyStep {
-            source: ".".into(),
-            target: "/app".into(),
-            base: "source".into(),
-            ignore: None,
-            gitignore: true,
-        })];
+        let steps = [gitignored_copy(".")];
         let contexts = backend.filtered_copy_contexts(&steps).unwrap();
         let generated = backend
             .dockerfile_contents(&mut IndexMap::new(), &IndexMap::new(), &[], &steps)

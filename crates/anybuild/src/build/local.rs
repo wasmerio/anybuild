@@ -6,11 +6,11 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, OnceLock};
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use indexmap::IndexMap;
 
-use crate::common::paths::normalize_absolute;
 use crate::operation::OperationContext;
 use crate::plan::{DependencyBackend, Mount, Package, Step};
 
@@ -82,88 +82,169 @@ fn build_ignore_set(patterns: &[String]) -> Result<globset::GlobSet> {
     Ok(builder.build()?)
 }
 
-/// Port of `shutil.copytree(source, target, dirs_exist_ok=True,
-/// ignore=shutil.ignore_patterns(*patterns))`: recursive copy that skips
-/// entries whose basename matches any pattern.
-pub fn copy_tree_with_ignore(source: &Path, target: &Path, patterns: &[String]) -> Result<()> {
-    let ignore = build_ignore_set(patterns)?;
-    copy_tree_inner(source, target, &ignore)
+/// Resolve the entire link chain before checking the canonical source root.
+pub(super) fn resolve_in_root(root: &Path, path: &Path) -> Result<PathBuf> {
+    let resolved = path
+        .canonicalize()
+        .with_context(|| format!("Failed to resolve copy source {}", path.display()))?;
+    ensure!(
+        resolved.starts_with(root),
+        "Copy source {} resolves outside the source root {}",
+        path.display(),
+        root.display()
+    );
+    Ok(resolved)
 }
 
-/// Copy a source tree using Git's ignore rules, while also applying AnyBuild's
-/// explicit basename patterns. Hidden files remain eligible unless ignored.
-pub fn copy_tree_with_gitignore(source: &Path, target: &Path, patterns: &[String]) -> Result<()> {
+fn copy_source_link(root: &Path, path: &Path, destination: &Path) -> Result<()> {
+    let resolved = resolve_in_root(root, path)?;
+    // Rebase even absolute links into the staged tree. Reusing the original
+    // text could point back to the host or depend on an ignored intermediate.
+    let mut link = PathBuf::new();
+    for parent in path.ancestors().skip(1) {
+        if let Ok(suffix) = resolved.strip_prefix(parent) {
+            link.push(suffix);
+            break;
+        }
+        link.push("..");
+    }
+    if link.as_os_str().is_empty() {
+        link.push(".");
+    }
+
+    // A previous run input may already have staged a file or link here.
+    // Replace it by renaming the new link without following the old one.
+    let parent = destination.parent().context("Missing link parent")?;
+    let staged = tempfile::Builder::new()
+        .make_in(parent, |path| {
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&link, path)
+            }
+            #[cfg(windows)]
+            if resolved.is_dir() {
+                std::os::windows::fs::symlink_dir(&link, path)
+            } else {
+                std::os::windows::fs::symlink_file(&link, path)
+            }
+            #[cfg(not(any(unix, windows)))]
+            Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+        })
+        .with_context(|| format!("Failed to create symlink {}", destination.display()))?;
+    staged
+        .persist(destination)
+        .with_context(|| format!("Failed to stage symlink {}", destination.display()))
+}
+
+// The walker opens these files before yielding the directory's children,
+// even when link traversal is disabled. A rule can exclude its own file.
+fn check_ignore_files(root: &Path, dir: &Path) -> Result<()> {
+    for name in [".gitignore", ".git/info/exclude"] {
+        let path = dir.join(name);
+        if path.exists() {
+            resolve_in_root(root, &path)?;
+        }
+    }
+    Ok(())
+}
+
+/// Copy a canonical source tree. Git rules only control filtering, never
+/// whether links may escape the selected directory.
+pub(super) fn copy_tree(
+    source: &Path,
+    target: &Path,
+    patterns: &[String],
+    gitignore: bool,
+) -> Result<()> {
     let explicit_ignore = build_ignore_set(patterns)?;
-    let source = source.to_path_buf();
-    let filter_root = source.clone();
-    let mut builder = ignore::WalkBuilder::new(&source);
+    // The root bypasses filter_entry, which can only return a boolean.
+    if gitignore {
+        check_ignore_files(source, source)?;
+    }
+    let filter_root = source.to_owned();
+    let filter_error = Arc::new(OnceLock::new());
+    let error = Arc::clone(&filter_error);
+    let mut builder = ignore::WalkBuilder::new(source);
     builder
         .hidden(false)
-        .follow_links(true)
-        .git_ignore(true)
-        .git_exclude(true)
+        .follow_links(false)
+        .git_ignore(gitignore)
+        .git_exclude(gitignore)
         .git_global(false)
         .ignore(false)
         .parents(false)
         .require_git(false)
         .filter_entry(move |entry| {
-            entry.path() == filter_root || !explicit_ignore.is_match(entry.file_name())
+            // The target of a project-wide copy or run input can live here.
+            if error.get().is_some()
+                || entry.file_name() == ".anybuild"
+                || explicit_ignore.is_match(entry.file_name())
+            {
+                return false;
+            }
+            if gitignore && entry.file_type().is_some_and(|kind| kind.is_dir()) {
+                if let Err(err) = check_ignore_files(&filter_root, entry.path()) {
+                    let _ = error.set(err);
+                    return false;
+                }
+            }
+            true
         });
 
     std::fs::create_dir_all(target)?;
     for entry in builder.build() {
         let entry = entry.with_context(|| format!("Failed to walk {}", source.display()))?;
-        if entry.path() == source {
+        if entry.depth() == 0 {
             continue;
         }
         let relative = entry
             .path()
-            .strip_prefix(&source)
+            .strip_prefix(source)
             .with_context(|| format!("Failed to relativize {}", entry.path().display()))?;
         let destination = target.join(relative);
-        let metadata = std::fs::metadata(entry.path())
-            .with_context(|| format!("Failed to stat {}", entry.path().display()))?;
-        if metadata.is_dir() {
+        if entry.path_is_symlink() {
+            copy_source_link(source, entry.path(), &destination)?;
+        } else if entry.file_type().is_some_and(|kind| kind.is_dir()) {
             std::fs::create_dir_all(&destination)?;
         } else {
-            if let Some(parent) = destination.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
             std::fs::copy(entry.path(), &destination)
                 .with_context(|| format!("Failed to copy {}", entry.path().display()))?;
         }
     }
-    Ok(())
-}
-
-fn copy_tree_inner(source: &Path, target: &Path, ignore: &globset::GlobSet) -> Result<()> {
-    std::fs::create_dir_all(target)?;
-    for entry in std::fs::read_dir(source)
-        .with_context(|| format!("Failed to read directory {}", source.display()))?
-    {
-        let entry = entry?;
-        let name = entry.file_name();
-        if ignore.is_match(Path::new(&name)) {
-            continue;
-        }
-        let src = entry.path();
-        let dst = target.join(&name);
-        // Follows symlinks, like shutil.copytree(symlinks=False).
-        let metadata =
-            std::fs::metadata(&src).with_context(|| format!("Failed to stat {}", src.display()))?;
-        if metadata.is_dir() {
-            copy_tree_inner(&src, &dst, ignore)?;
-        } else {
-            std::fs::copy(&src, &dst)
-                .with_context(|| format!("Failed to copy {}", src.display()))?;
-        }
+    if let Some(error) = filter_error.get() {
+        bail!("{error:#}");
     }
     Ok(())
 }
 
-/// `shutil.copytree(..., dirs_exist_ok=True)` without ignore patterns.
-pub fn copy_tree(source: &Path, target: &Path) -> Result<()> {
-    copy_tree_with_ignore(source, target, &[])
+fn copy_source(
+    base: &Path,
+    input: &str,
+    target: &Path,
+    patterns: &[String],
+    gitignore: bool,
+) -> Result<()> {
+    let path = pythonic_join(base, input);
+    let source = resolve_in_root(&base.canonicalize()?, &path)?;
+    // An explicit source link can name the target through a different path.
+    if target
+        .canonicalize()
+        .is_ok_and(|existing| existing == source)
+    {
+        return Ok(());
+    }
+    if source.is_dir() {
+        return copy_tree(&source, target, patterns, gitignore);
+    }
+    ensure!(
+        source.is_file(),
+        "Source {input} is not a file or directory"
+    );
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::copy(&source, target).with_context(|| format!("Failed to copy {}", path.display()))?;
+    Ok(())
 }
 
 /// Python `base / part`: empty parts are no-ops and absolute parts replace
@@ -371,22 +452,13 @@ impl LocalBuildBackend {
                 let inputs = step.inputs.as_deref().unwrap_or(&[]);
                 if !inputs.is_empty() {
                     for input in inputs {
-                        let source = pythonic_join(&self.src_dir, input);
                         let target = pythonic_join(&build_path, input);
                         self.report_build_step(format!(
                             "Copying {} to {}",
                             input,
                             target.display()
                         ));
-                        if let Some(parent) = target.parent() {
-                            std::fs::create_dir_all(parent)?;
-                        }
-                        if source.is_dir() {
-                            copy_tree(&source, &target)?;
-                        } else {
-                            std::fs::copy(&source, &target)
-                                .with_context(|| format!("Failed to copy {}", source.display()))?;
-                        }
+                        copy_source(&self.src_dir, input, &target, &[], false)?;
                     }
                     let all_inputs = inputs.join(", ");
                     extra = format!(" # using {all_inputs}");
@@ -442,7 +514,6 @@ impl LocalBuildBackend {
                     ignore_extra = format!(" # ignoring {}", step_ignore.join(", "));
                 }
                 let mut ignore_matches: Vec<String> = step_ignore.to_vec();
-                ignore_matches.push(".anybuild".to_owned());
                 ignore_matches.push("Anybuild".to_owned());
 
                 if step.is_download() {
@@ -461,26 +532,8 @@ impl LocalBuildBackend {
                         "Copy to {} from {}{}",
                         step.target, step.source, ignore_extra
                     ));
-                    let source = pythonic_join(base, &step.source);
                     let target = pythonic_join(&build_path, &step.target);
-                    if normalize_absolute(&source)? == normalize_absolute(&target)? {
-                        return Ok(());
-                    }
-                    if let Some(parent) = target.parent() {
-                        std::fs::create_dir_all(parent)?;
-                    }
-                    if source.is_dir() {
-                        if step.gitignore {
-                            copy_tree_with_gitignore(&source, &target, &ignore_matches)?;
-                        } else {
-                            copy_tree_with_ignore(&source, &target, &ignore_matches)?;
-                        }
-                    } else if source.is_file() {
-                        std::fs::copy(&source, &target)
-                            .with_context(|| format!("Failed to copy {}", source.display()))?;
-                    } else {
-                        bail!("Source {} is not a file or directory", step.source);
-                    }
+                    copy_source(base, &step.source, &target, &ignore_matches, step.gitignore)?;
                 }
             }
             Step::Env(step) => {
@@ -580,6 +633,114 @@ mod tests {
         std::fs::write(path, content).unwrap();
     }
 
+    #[cfg(unix)]
+    fn source_steps(input: &str) -> [Step; 2] {
+        use crate::plan::{CopyStep, RunStep};
+
+        [
+            Step::Copy(CopyStep {
+                source: input.into(),
+                target: input.into(),
+                base: "source".into(),
+                ignore: None,
+                gitignore: false,
+            }),
+            Step::Run(RunStep {
+                command: "touch ran".into(),
+                inputs: Some(vec![input.into()]),
+                outputs: None,
+                group: None,
+            }),
+        ]
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn local_source_copies_reject_outside_links_before_running_commands() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        std::fs::create_dir_all(src.join("tree/nested")).unwrap();
+        write(&tmp.path().join("src-other/canary"), "outside");
+        symlink("../src-other/canary", src.join("file")).unwrap();
+        symlink("../src-other", src.join("dir")).unwrap();
+        symlink("file", src.join("chain")).unwrap();
+        symlink("../../dir", src.join("tree/nested/link")).unwrap();
+        std::fs::create_dir(src.join("files")).unwrap();
+        symlink("../chain", src.join("files/link")).unwrap();
+
+        let mut backend = LocalBuildBackend::new(
+            src,
+            tmp.path().join("assets"),
+            None,
+            OperationContext::for_test(),
+        );
+        for (input, entry) in [
+            ("file", "file"),
+            ("dir", "dir"),
+            ("chain", "chain"),
+            ("dir/canary", "dir/canary"),
+            ("../src-other/canary", "../src-other/canary"),
+            ("tree", "tree/nested/link"),
+            ("files", "files/link"),
+        ] {
+            for step in source_steps(input) {
+                let result = backend.build(
+                    "app",
+                    &IndexMap::new(),
+                    &IndexMap::new(),
+                    &[],
+                    std::slice::from_ref(&step),
+                );
+                let staged = backend.build_path.join(entry);
+                assert!(staged.symlink_metadata().is_err(), "staged {step:?}");
+                assert!(!backend.build_path.join("ran").exists(), "{step:?}");
+                let error = result.unwrap_err();
+                assert!(error.to_string().contains("outside"), "{step:?}: {error:#}");
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn local_source_copies_preserve_internal_links_without_applying_gitignore() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        write(&src.join("tree/.gitignore"), "keep.txt\n");
+        write(&src.join("tree/keep.txt"), "inside");
+        symlink(src.join("tree/keep.txt"), src.join("tree/link")).unwrap();
+        copy_source(&src, "tree/link", &src.join("tree/keep.txt"), &[], false).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(src.join("tree/keep.txt")).unwrap(),
+            "inside"
+        );
+        let mut backend = LocalBuildBackend::new(
+            src,
+            tmp.path().join("assets"),
+            None,
+            OperationContext::for_test(),
+        );
+        let [copy, run_tree] = source_steps(".");
+        let [_, run_file] = source_steps("tree/link");
+        for steps in [
+            vec![run_tree.clone()],
+            vec![run_tree, copy.clone()],
+            vec![run_file, copy],
+        ] {
+            backend
+                .build("app", &IndexMap::new(), &IndexMap::new(), &[], &steps)
+                .unwrap();
+            let staged = backend.build_path.join("tree/link");
+            assert_eq!(std::fs::read_link(&staged).unwrap(), Path::new("keep.txt"));
+            assert_eq!(std::fs::read_to_string(staged).unwrap(), "inside");
+            assert!(backend.build_path.join("ran").exists());
+            assert!(!backend.build_path.join(".anybuild").exists());
+        }
+    }
+
     #[test]
     fn copy_tree_skips_ignored_basenames_at_every_level() {
         let tmp = tempfile::tempdir().unwrap();
@@ -593,15 +754,15 @@ mod tests {
         write(&src.join(".anybuild/state"), "state");
         write(&src.join("Anybuild"), "plan");
 
-        copy_tree_with_ignore(
+        copy_tree(
             &src,
             &dst,
             &[
                 "*.log".to_owned(),
                 "node_modules".to_owned(),
-                ".anybuild".to_owned(),
                 "Anybuild".to_owned(),
             ],
+            false,
         )
         .unwrap();
 
@@ -677,9 +838,27 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn gitignore_rules_cannot_hide_their_own_outside_link() {
+        use std::os::unix::fs::symlink;
+
+        for rules in [".gitignore", "web/.gitignore", ".git/info/exclude"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let source = tmp.path().canonicalize().unwrap().join("src");
+            let link = source.join(rules);
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            let outside = tmp.path().join("rules");
+            write(&outside, "*\n");
+            symlink(outside, link).unwrap();
+            let error = copy_tree(&source, &tmp.path().join("dst"), &[], true).unwrap_err();
+            assert!(error.to_string().contains("outside"), "{rules}: {error:#}");
+        }
+    }
+
+    #[test]
     fn copy_tree_uses_root_nested_and_negated_gitignore_rules() {
         let tmp = tempfile::tempdir().unwrap();
-        let src = tmp.path().join("src");
+        let src = tmp.path().canonicalize().unwrap().join("src");
         let dst = tmp.path().join("dst");
         write(
             &src.join(".gitignore"),
@@ -698,7 +877,7 @@ mod tests {
             "ignored explicitly",
         );
 
-        copy_tree_with_gitignore(&src, &dst, &["node_modules".to_owned()]).unwrap();
+        copy_tree(&src, &dst, &["node_modules".to_owned()], true).unwrap();
 
         assert!(dst.join("index.html").is_file());
         assert!(dst.join("important.log").is_file());
@@ -721,7 +900,7 @@ mod tests {
         write(&dst.join("a.txt"), "old");
         write(&dst.join("other.txt"), "keep");
 
-        copy_tree(&src, &dst).unwrap();
+        copy_tree(&src, &dst, &[], false).unwrap();
 
         assert_eq!(std::fs::read_to_string(dst.join("a.txt")).unwrap(), "new");
         assert_eq!(
@@ -739,7 +918,7 @@ mod tests {
         write(&src.join("cache-22"), "x");
         write(&src.join("cachet"), "x");
 
-        copy_tree_with_ignore(&src, &dst, &["cache-?".to_owned()]).unwrap();
+        copy_tree(&src, &dst, &["cache-?".to_owned()], false).unwrap();
 
         assert!(!dst.join("cache-1").exists());
         assert!(dst.join("cache-22").is_file());

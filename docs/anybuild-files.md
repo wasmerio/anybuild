@@ -119,6 +119,17 @@ These are available in every Anybuild file and stdlib module:
 overrides know which step to replace. `$PORT` inside `start`/`after_deploy`
 commands is substituted with the configured port.
 
+### Source copies and symlinks
+
+The local builder checks each `copy()` source and `run(inputs = ...)` path
+against the workspace root, or the assets root for `base = "assets"`. For
+directory copies, symlinks must resolve inside the selected directory, even
+through other links. Anybuild preserves them as relative links in the copy.
+These checks apply whether or not you set `gitignore = True`.
+
+Docker uses the same checks when staging a directory with `gitignore = True`.
+Local build commands still run with the host user's permissions.
+
 ### `file_exists()`
 
 `file_exists("package.json")` checks the app source tree — the workspace
