@@ -6,6 +6,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, OnceLock};
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use indexmap::IndexMap;
@@ -90,16 +91,74 @@ pub fn copy_tree_with_ignore(source: &Path, target: &Path, patterns: &[String]) 
     copy_tree_inner(source, target, &ignore)
 }
 
-/// Copy a source tree using Git's ignore rules, while also applying AnyBuild's
+/// Resolve the entire link chain before checking the canonical source root.
+pub(super) fn resolve_in_root(root: &Path, path: &Path) -> Result<PathBuf> {
+    let resolved = path
+        .canonicalize()
+        .with_context(|| format!("Failed to resolve copy source {}", path.display()))?;
+    ensure!(
+        resolved.starts_with(root),
+        "Copy source {} resolves outside the source root {}",
+        path.display(),
+        root.display()
+    );
+    Ok(resolved)
+}
+
+fn copy_source_link(root: &Path, path: &Path, destination: &Path) -> Result<()> {
+    let resolved = resolve_in_root(root, path)?;
+    // Rebase even absolute links into the staged tree. Reusing the original
+    // text could point back to the host or depend on an ignored intermediate.
+    let mut link = PathBuf::new();
+    for parent in path.ancestors().skip(1) {
+        if let Ok(suffix) = resolved.strip_prefix(parent) {
+            link.push(suffix);
+            break;
+        }
+        link.push("..");
+    }
+    if link.as_os_str().is_empty() {
+        link.push(".");
+    }
+
+    #[cfg(unix)]
+    let result = std::os::unix::fs::symlink(link, destination);
+    #[cfg(windows)]
+    let result = if resolved.is_dir() {
+        std::os::windows::fs::symlink_dir(link, destination)
+    } else {
+        std::os::windows::fs::symlink_file(link, destination)
+    };
+    #[cfg(not(any(unix, windows)))]
+    let result = Err(std::io::Error::from(std::io::ErrorKind::Unsupported));
+    result.with_context(|| format!("Failed to create symlink {}", destination.display()))
+}
+
+// The walker opens these files before yielding the directory's children,
+// even when link traversal is disabled. A rule can exclude its own file.
+fn check_ignore_files(root: &Path, dir: &Path) -> Result<()> {
+    for name in [".gitignore", ".git/info/exclude"] {
+        let path = dir.join(name);
+        if path.exists() {
+            resolve_in_root(root, &path)?;
+        }
+    }
+    Ok(())
+}
+
+/// Copy a canonical source tree using Git's ignore rules and Anybuild's
 /// explicit basename patterns. Hidden files remain eligible unless ignored.
 pub fn copy_tree_with_gitignore(source: &Path, target: &Path, patterns: &[String]) -> Result<()> {
     let explicit_ignore = build_ignore_set(patterns)?;
-    let source = source.to_path_buf();
-    let filter_root = source.clone();
-    let mut builder = ignore::WalkBuilder::new(&source);
+    // The root bypasses filter_entry, which can only return a boolean.
+    check_ignore_files(source, source)?;
+    let filter_root = source.to_owned();
+    let filter_error = Arc::new(OnceLock::new());
+    let error = Arc::clone(&filter_error);
+    let mut builder = ignore::WalkBuilder::new(source);
     builder
         .hidden(false)
-        .follow_links(true)
+        .follow_links(false)
         .git_ignore(true)
         .git_exclude(true)
         .git_global(false)
@@ -107,31 +166,40 @@ pub fn copy_tree_with_gitignore(source: &Path, target: &Path, patterns: &[String
         .parents(false)
         .require_git(false)
         .filter_entry(move |entry| {
-            entry.path() == filter_root || !explicit_ignore.is_match(entry.file_name())
+            if error.get().is_some() || explicit_ignore.is_match(entry.file_name()) {
+                return false;
+            }
+            if entry.file_type().is_some_and(|kind| kind.is_dir()) {
+                if let Err(err) = check_ignore_files(&filter_root, entry.path()) {
+                    let _ = error.set(err);
+                    return false;
+                }
+            }
+            true
         });
 
     std::fs::create_dir_all(target)?;
     for entry in builder.build() {
         let entry = entry.with_context(|| format!("Failed to walk {}", source.display()))?;
-        if entry.path() == source {
+        if entry.depth() == 0 {
             continue;
         }
         let relative = entry
             .path()
-            .strip_prefix(&source)
+            .strip_prefix(source)
             .with_context(|| format!("Failed to relativize {}", entry.path().display()))?;
         let destination = target.join(relative);
-        let metadata = std::fs::metadata(entry.path())
-            .with_context(|| format!("Failed to stat {}", entry.path().display()))?;
-        if metadata.is_dir() {
+        if entry.path_is_symlink() {
+            copy_source_link(source, entry.path(), &destination)?;
+        } else if entry.file_type().is_some_and(|kind| kind.is_dir()) {
             std::fs::create_dir_all(&destination)?;
         } else {
-            if let Some(parent) = destination.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
             std::fs::copy(entry.path(), &destination)
                 .with_context(|| format!("Failed to copy {}", entry.path().display()))?;
         }
+    }
+    if let Some(error) = filter_error.get() {
+        bail!("{error:#}");
     }
     Ok(())
 }
@@ -462,6 +530,11 @@ impl LocalBuildBackend {
                         step.target, step.source, ignore_extra
                     ));
                     let source = pythonic_join(base, &step.source);
+                    let source = if step.gitignore {
+                        resolve_in_root(&base.canonicalize()?, &source)?
+                    } else {
+                        source
+                    };
                     let target = pythonic_join(&build_path, &step.target);
                     if normalize_absolute(&source)? == normalize_absolute(&target)? {
                         return Ok(());
@@ -677,9 +750,28 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn gitignore_rules_cannot_hide_their_own_outside_link() {
+        use std::os::unix::fs::symlink;
+
+        for rules in [".gitignore", "web/.gitignore", ".git/info/exclude"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let source = tmp.path().canonicalize().unwrap().join("src");
+            let link = source.join(rules);
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            let outside = tmp.path().join("rules");
+            write(&outside, "*\n");
+            symlink(outside, link).unwrap();
+            let error =
+                copy_tree_with_gitignore(&source, &tmp.path().join("dst"), &[]).unwrap_err();
+            assert!(error.to_string().contains("outside"), "{rules}: {error:#}");
+        }
+    }
+
+    #[test]
     fn copy_tree_uses_root_nested_and_negated_gitignore_rules() {
         let tmp = tempfile::tempdir().unwrap();
-        let src = tmp.path().join("src");
+        let src = tmp.path().canonicalize().unwrap().join("src");
         let dst = tmp.path().join("dst");
         write(
             &src.join(".gitignore"),
