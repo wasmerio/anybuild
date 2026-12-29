@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.35.1](https://github.com/wasmerio/anybuild/compare/v0.35.0...v0.35.1) (2026-12-29)
+
+
+### Bug Fixes
+
+* contain source symlinks in local builds and Docker contexts ([#155](https://github.com/wasmerio/anybuild/issues/155)) ([7f5d67b](https://github.com/wasmerio/anybuild/commit/7f5d67b076513ccbbc7ae3eda67ece5c591a7896))
+
 ## [0.35.0](https://github.com/wasmerio/anybuild/compare/v0.34.1...v0.35.0) (2026-12-22)
 
 
